@@ -1,7 +1,12 @@
 """Book commands are executed only by the queue after the worker exits."""
 
-import os, shutil, time, uuid, subprocess
+import os
+import shutil
+import subprocess
+import time
+import uuid
 from pathlib import Path
+
 from pipeline import read, write
 from storage import job_lock
 
@@ -57,7 +62,7 @@ def clear_processed(child):
 
 
 def apply(child, command):
-    from mode_jobs import rules_for, existing_outputs
+    from mode_jobs import existing_outputs, rules_for
 
     child = Path(child)
     with job_lock(child):

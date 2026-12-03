@@ -1,12 +1,16 @@
 """Synthetic fixtures only; no user manga or GPU work."""
 
-import io, tempfile, zipfile
+import contextlib
+import io
+import tempfile
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
-from PIL import Image
-from pipeline import scan, run, read, write, sha
-from storage import target_for, snapshot, signature
+
 from cleanup_completed import cleanup
+from PIL import Image
+from pipeline import read, run, scan, sha, write
+from storage import signature, snapshot, target_for
 
 
 class FixtureEngine:
@@ -116,11 +120,8 @@ def main():
                 raise OSError("fixture disconnect")
             return original(src, dst, j)
 
-        with patch("storage.snapshot", fail_second):
-            try:
-                scan(multi, root / "multijob", output_root=output)
-            except OSError:
-                pass
+        with patch("storage.snapshot", fail_second), contextlib.suppress(OSError):
+            scan(multi, root / "multijob", output_root=output)
         first = read(next((root / "multijob/state/checkpoints").glob("*.json")))["state"]["id"]
         scan(multi, root / "multijob", output_root=output)
         assert first in [a["id"] for a in read(root / "multijob/status/inventory.json")["archives"]]

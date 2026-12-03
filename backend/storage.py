@@ -1,11 +1,17 @@
 """Local snapshots and durable scan checkpoints."""
 
-from pathlib import Path
+import errno
+import hashlib
+import os
+import shutil
+import time
+import zipfile
 from contextlib import contextmanager
-import errno, hashlib, os, shutil, time, zipfile
+from pathlib import Path
+
+from archive_pages import ARCHIVES, archive_entries
 from control import check
 from path_identity import same_location
-from archive_pages import ARCHIVES, archive_entries
 
 
 class JobBusy(OSError):
@@ -54,7 +60,7 @@ def signature(path):
 
 
 def snapshot(source, dest, job):
-    from pipeline import read, write, sha
+    from pipeline import read, sha, write
 
     state = dest.with_suffix(".transfer.json")
     partial = dest.with_suffix(".download.partial")
@@ -160,7 +166,6 @@ def default_job(source, cache_root, recursive=False, only_name=None):
 
 
 def target_for(item, plan):
-    from pathlib import PurePosixPath
     import re
 
     suffix = plan.get("output_suffix", "-JaNai4X")
@@ -177,7 +182,7 @@ def refresh_colors(job, inventory):
     """Upgrade cached classifications under the caller's task lock, using local snapshots."""
     from color_detection import VERSION, classify
     from PIL import Image
-    from pipeline import read, write, sha
+    from pipeline import read, sha, write
 
     job = Path(job)
     refreshed = False
@@ -220,8 +225,8 @@ def refresh_colors(job, inventory):
 
 
 def scan_local(source, job, recursive=False, only_name=None, output_root="./output"):
-    from pipeline import read, write, sha, validate_member, natural, metadata, IMAGES
     from color_detection import VERSION
+    from pipeline import IMAGES, metadata, natural, read, sha, validate_member, write
 
     source = Path(source).resolve()
     job = Path(job).resolve()

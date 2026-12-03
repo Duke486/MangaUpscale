@@ -1,10 +1,12 @@
 """Bounded retries and per-book isolation. Never log source names."""
 
-import os, sys, time, subprocess
-from pathlib import Path
-from pipeline import read, write
-from control import check
+import os
+import time
 from contextlib import contextmanager
+from pathlib import Path
+
+from control import check
+from pipeline import read, write
 
 
 @contextmanager
@@ -97,7 +99,6 @@ def run_queue(job, runtime, invoke=None, sleep=time.sleep):
             pending.appendleft(target)
         child = pending.popleft()
         index = children.index(child) + 1
-        switched = False
         check()
         skipped_keys.discard(child.name)
         os.environ["MANGA_CHILD_KEY"] = child.name
@@ -110,7 +111,7 @@ def run_queue(job, runtime, invoke=None, sleep=time.sleep):
                 "updated_epoch": time.time(),
             },
         )
-        from book_actions import choice, apply
+        from book_actions import apply, choice
 
         marker = child / "status/rebuild-bw.json"
         if marker.exists():
@@ -171,7 +172,6 @@ def run_queue(job, runtime, invoke=None, sleep=time.sleep):
                     else:
                         completed = succeeded(child)
                 pending.appendleft(target)
-                switched = True
                 break
             if code == -10:
                 skipped_keys.add(child.name)

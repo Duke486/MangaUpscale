@@ -1,6 +1,9 @@
 """Retain startup errors even when launched without a console."""
 
-import os, sys, traceback, json
+import json
+import os
+import sys
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent

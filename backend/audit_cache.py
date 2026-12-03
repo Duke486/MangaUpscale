@@ -1,8 +1,13 @@
 """Verify cached archives and report damaged files."""
 
-import argparse, contextlib, hashlib, json, os, zipfile
+import argparse
+import contextlib
+import json
+import os
+import zipfile
 from pathlib import Path
-from pipeline import read, sha, error_report
+
+from pipeline import error_report, read, sha
 
 
 def audit(job, recent):
@@ -81,7 +86,7 @@ def main():
         print(json.dumps(result))
     except Exception as e:
         print(json.dumps(error_report(e)))
-        raise SystemExit(1)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

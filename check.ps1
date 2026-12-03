@@ -1,4 +1,5 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param([string]$Python = 'python')
+$ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
     & $Python -m ruff check .
@@ -12,4 +13,3 @@ try {
     & $Python -B packaging/selftest.py
     if ($LASTEXITCODE -ne 0) { throw 'Launcher test failed' }
 } finally { Pop-Location }
-param([string]$Python = 'python')

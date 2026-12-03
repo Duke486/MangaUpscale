@@ -2,18 +2,18 @@
 
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "backend")]
-from pipeline import read, write
-from event_stream import read_events
-from queue_runner import run_queue
 from book_actions import choice
+from event_stream import read_events
+from pipeline import read, write
+from queue_runner import run_queue
 from storage import job_lock
 
 
@@ -34,9 +34,10 @@ class Regressions(unittest.TestCase):
     def test_conflict_policy_and_explicit_rescan(self):
         import io
         import zipfile
-        from PIL import Image
+
         from demand import prepare
         from mode_jobs import prepare_saved
+        from PIL import Image
 
         source = self.root / "library"
         source.mkdir()
@@ -108,8 +109,9 @@ class Regressions(unittest.TestCase):
     def test_publish_failure_does_not_write_complete_receipt(self):
         import io
         import zipfile
+
         from PIL import Image
-        from pipeline import scan, run, sha
+        from pipeline import run, scan, sha
         from selftest import FixtureEngine
 
         source = self.root / "source"
@@ -133,18 +135,15 @@ class Regressions(unittest.TestCase):
                 raise PermissionError("synthetic publication failure")
             return original(path, target)
 
-        with patch.object(Path, "rename", fail_publish):
-            with self.assertRaises(PermissionError):
-                run(job, job / "plan.json", runtime, FixtureEngine())
+        with patch.object(Path, "rename", fail_publish), self.assertRaises(PermissionError):
+            run(job, job / "plan.json", runtime, FixtureEngine())
         self.assertFalse((job / "status" / ("receipt-" + aid + ".json")).exists())
         self.assertTrue(list((self.root / "out").rglob("*.partial")))
 
     def test_lock_does_not_grow_or_allow_second_owner(self):
         for _ in range(3):
-            with job_lock(self.root):
-                with self.assertRaises(OSError):
-                    with job_lock(self.root):
-                        self.fail("duplicate owner")
+            with job_lock(self.root), self.assertRaises(OSError), job_lock(self.root):
+                self.fail("duplicate owner")
         self.assertEqual((self.root / "state/session.lock").stat().st_size, 1)
 
     def test_main_keeps_scan_failures_and_blocked_state(self):
@@ -179,9 +178,9 @@ class Regressions(unittest.TestCase):
                     patch("queue_runner.run_queue", return_value=batch),
                     patch.object(sys, "argv", args),
                     patch("builtins.print"),
+                    self.assertRaises(SystemExit) as result,
                 ):
-                    with self.assertRaises(SystemExit) as result:
-                        demand.main()
+                    demand.main()
                 self.assertEqual(result.exception.code, 1)
                 self.assertEqual(
                     read(self.root / "status/status.json")["state"],
@@ -199,7 +198,7 @@ class Regressions(unittest.TestCase):
         invoke.assert_not_called()
 
     def test_retry_then_success(self):
-        child = self.child()
+        self.child()
         calls = []
 
         def invoke(task):
@@ -218,7 +217,7 @@ class Regressions(unittest.TestCase):
         )
 
     def test_disk_full_blocks_without_retry(self):
-        child = self.child()
+        self.child()
 
         def invoke(task):
             write(

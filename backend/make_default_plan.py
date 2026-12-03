@@ -1,6 +1,7 @@
 """Default per-page model routing."""
 
-import argparse, json
+import argparse
+import json
 from pathlib import Path
 
 

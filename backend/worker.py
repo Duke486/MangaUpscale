@@ -1,7 +1,11 @@
-import argparse, ctypes, os, sys, json, traceback
+import argparse
+import ctypes
+import os
+import sys
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from contextlib import redirect_stdout, redirect_stderr
-from pipeline import run, write, read, error_report
+
+from pipeline import error_report, read, run, write
 
 
 def main():

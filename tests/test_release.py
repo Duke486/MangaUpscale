@@ -1,20 +1,20 @@
-import io
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "backend"), str(ROOT / "ui_runtime")]
+from pipeline import validate_member
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
-from preview_panel import DecodePair
+
 from backend.runtime_config import load_runtime
-from pipeline import validate_member
+from preview_panel import DecodePair
 
 
 class ReleaseTests(unittest.TestCase):

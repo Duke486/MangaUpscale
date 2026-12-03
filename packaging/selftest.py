@@ -2,12 +2,12 @@
 
 import hashlib
 import os
-from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
 import tomllib
+from pathlib import Path
 
 
 def main():
@@ -17,12 +17,12 @@ def main():
     ]["version"]
     seven = shutil.which("7z")
     if not seven:
-        seven = str(Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe")
+        seven = str(Path(os.environ["PROGRAMFILES"]) / "7-Zip/7z.exe")
     seven = Path(seven)
     if seven.parent.name == "shims":
         seven = seven.parent.parent / "apps/7zip/current/7z.exe"
     if not seven.with_name("7z.dll").is_file():
-        seven = Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"
+        seven = Path(os.environ["PROGRAMFILES"]) / "7-Zip/7z.exe"
     csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     with tempfile.TemporaryDirectory(prefix="manga-launcher-test-") as temp:
         work = Path(temp).resolve()
@@ -73,6 +73,7 @@ def main():
                 "/nologo",
                 "/target:winexe",
                 "/platform:x64",
+                "/codepage:65001",
                 "/reference:System.Windows.Forms.dll",
                 "/reference:System.Drawing.dll",
                 "/resource:" + str(seven) + ",7z.exe",

@@ -1,14 +1,27 @@
-"""Cooperative pause and cancellation; stop always takes priority."""
+"""Cooperative pause and cancellation via in-process callbacks or marker files."""
 
-import os, time
+import os
+import time
 from pathlib import Path
+
+_hook = None
 
 
 class Stopped(Exception):
     pass
 
 
+def set_hook(fn):
+    """Install an in-process check(pause: bool) hook for zero-disk-IO cancellation."""
+    global _hook
+    _hook = fn
+
+
 def check(pause=True):
+    if _hook is not None:
+        _hook(pause)
+        return
+
     def stopped():
         for name in ("MANGA_STOP_FILE", "MANGA_BOOK_STOP_FILE"):
             marker = os.environ.get(name)
