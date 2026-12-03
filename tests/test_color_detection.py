@@ -1,20 +1,20 @@
 """Synthetic local color, page-margin marks and scan-tint regressions."""
 
 import io
-from pathlib import Path
 import sys
 import tempfile
-from unittest.mock import patch
-import zipfile
 import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "backend")]
-from PIL import Image, ImageDraw
-from pipeline import metadata, read, run, sha, write, scan
-from mode_jobs import prepare_saved, rules_for
-from demand import prepare
 from color_detection import VERSION
+from demand import prepare
+from mode_jobs import prepare_saved, rules_for
+from PIL import Image, ImageDraw
+from pipeline import metadata, read, run, scan, sha, write
 
 
 def fixture(kind):

@@ -2,12 +2,12 @@
 
 import io
 import os
-from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 import zipfile
+from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "backend")]
@@ -88,9 +88,11 @@ class DefaultMode(unittest.TestCase):
             write(request, {"mode": "flat"})
             raise PermissionError("synthetic write failure")
 
-        with patch("default_mode._update_plan", side_effect=fail_update):
-            with self.assertRaises(PermissionError):
-                take_request(self.job)
+        with (
+            patch("default_mode._update_plan", side_effect=fail_update),
+            self.assertRaises(PermissionError),
+        ):
+            take_request(self.job)
         self.assertEqual(read(processing)["mode"], "color")
         self.assertEqual(read(child / "status/rebuild-bw.json")["mode"], "color")
         self.assertEqual(read(child / "plan.json")["bw_mode"], "manga")
@@ -103,17 +105,19 @@ class DefaultMode(unittest.TestCase):
 
     def test_write_error_is_reported_instead_of_queued_success(self):
         self.child("a")
-        with patch("default_mode._update_plan", side_effect=PermissionError("fixture")):
-            with self.assertRaises(PermissionError):
-                submit(self.job, {"mode": "color"})
+        with (
+            patch("default_mode._update_plan", side_effect=PermissionError("fixture")),
+            self.assertRaises(PermissionError),
+        ):
+            submit(self.job, {"mode": "color"})
         self.assertTrue((self.job / "status/default-mode-processing.json").exists())
         self.assertEqual(submit(self.job, {"mode": "flat"})["mode"], "flat")
         with self.assertRaisesRegex(ValueError, "invalid_default_mode"):
             submit(self.job, {"mode": "invalid"})
 
     def test_switching_models_republishes_correct_sizes_and_reuses_matching_cache(self):
-        from PIL import Image
         from demand import prepare
+        from PIL import Image
 
         source = self.job / "library"
         source.mkdir()

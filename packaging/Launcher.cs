@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -36,30 +37,16 @@ class Launcher
                     {
                         if (Directory.Exists(install))
                             throw new IOException("运行目录不完整，请将此目录移走后重试：" + install);
-                        using (Form form = new Form())
-                        {
-                            form.Text = "漫画超分 · 首次启动";
-                            form.ClientSize = new Size(460, 130);
-                            form.FormBorderStyle = FormBorderStyle.FixedDialog;
-                            form.StartPosition = FormStartPosition.CenterScreen;
-                            form.MaximizeBox = false;
-                            form.ControlBox = false;
-                            Label label = new Label { Text = "正在解包运行环境，完成后自动打开。\n首次启动约需几分钟，后续无需解包。", AutoSize = false, Location = new Point(24, 20), Size = new Size(410, 50) };
-                            ProgressBar bar = new ProgressBar { Style = ProgressBarStyle.Marquee, Location = new Point(24, 85), Size = new Size(410, 15) };
-                            form.Controls.Add(label);
-                            form.Controls.Add(bar);
-                            form.Show();
-                            Application.DoEvents();
-                            Install(parent, install, label);
-                            form.Close();
-                        }
+                        RunInstallDialog(parent, install);
                     }
                     if (!File.Exists(Path.Combine(install, "client-ready.ok")))
                     {
-                        Process setup = Process.Start(new ProcessStartInfo(Path.Combine(install, "runtime", "python", "python.exe"),
-                            "-u \"" + Path.Combine(install, "setup_client.py") + "\"") { WorkingDirectory = install, UseShellExecute = false });
-                        setup.WaitForExit();
-                        if (setup.ExitCode != 0) throw new IOException("首次安装失败，请检查网络后重新打开；已下载内容会保留。");
+                        using (Process setup = Process.Start(new ProcessStartInfo(Path.Combine(install, "runtime", "python", "python.exe"),
+                            "-u \"" + Path.Combine(install, "setup_client.py") + "\"") { WorkingDirectory = install, UseShellExecute = false }))
+                        {
+                            setup.WaitForExit();
+                            if (setup.ExitCode != 0) throw new IOException("首次安装失败，请检查网络后重新打开；已下载内容会保留。");
+                        }
                     }
                 }
                 finally { mutex.ReleaseMutex(); }
@@ -68,15 +55,17 @@ class Launcher
             if (!File.Exists(python) || !File.Exists(Path.Combine(install, "bootstrap.py")))
                 throw new IOException("运行环境文件缺失：" + install);
             string extra = Array.IndexOf(args, "--startup-test") >= 0 ? " --startup-test" : "";
-            Process process = Process.Start(new ProcessStartInfo(python, "-B \"" + Path.Combine(install, "bootstrap.py") + "\"" + extra) {
+            using (Process process = Process.Start(new ProcessStartInfo(python, "-B \"" + Path.Combine(install, "bootstrap.py") + "\"" + extra) {
                 WorkingDirectory = install,
                 UseShellExecute = false,
                 CreateNoWindow = true
-            });
-            if (extra.Length != 0)
+            }))
             {
-                process.WaitForExit();
-                Environment.ExitCode = process.ExitCode;
+                if (extra.Length != 0)
+                {
+                    process.WaitForExit();
+                    Environment.ExitCode = process.ExitCode;
+                }
             }
         }
         catch (Exception error)
@@ -86,7 +75,111 @@ class Launcher
         }
     }
 
-    static void Install(string parent, string install, Label label)
+    static void RunInstallDialog(string parent, string install)
+    {
+        Exception installError = null;
+        Thread worker = null;
+        bool canClose = false;
+
+        using (Form form = new Form())
+        {
+            form.Text = "漫画超分 · 首次启动";
+            form.ClientSize = new Size(460, 140);
+            form.FormBorderStyle = FormBorderStyle.FixedDialog;
+            form.StartPosition = FormStartPosition.CenterScreen;
+            form.MaximizeBox = false;
+            form.ControlBox = false;
+
+            Label label = new Label {
+                Text = "正在校验并解包运行环境，完成后自动打开。\n首次启动约需几分钟，后续无需解包。",
+                AutoSize = false,
+                Location = new Point(24, 18),
+                Size = new Size(412, 46)
+            };
+            ProgressBar bar = new ProgressBar {
+                Style = ProgressBarStyle.Continuous,
+                Minimum = 0,
+                Maximum = 100,
+                Value = 0,
+                Location = new Point(24, 76),
+                Size = new Size(412, 18)
+            };
+            Label detail = new Label {
+                Text = "0%",
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleRight,
+                Location = new Point(24, 100),
+                Size = new Size(412, 20)
+            };
+            form.Controls.Add(label);
+            form.Controls.Add(bar);
+            form.Controls.Add(detail);
+
+            form.FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (!canClose) e.Cancel = true;
+            };
+
+            form.Shown += delegate
+            {
+                worker = new Thread(delegate()
+                {
+                    try
+                    {
+                        Install(parent, install, form, label, bar, detail);
+                    }
+                    catch (Exception ex)
+                    {
+                        installError = ex;
+                    }
+                    finally
+                    {
+                        if (!form.IsDisposed && form.IsHandleCreated)
+                        {
+                            try
+                            {
+                                form.BeginInvoke((MethodInvoker)delegate
+                                {
+                                    canClose = true;
+                                    form.Close();
+                                });
+                            }
+                            catch (ObjectDisposedException) { }
+                            catch (InvalidOperationException) { }
+                        }
+                    }
+                });
+                worker.IsBackground = true;
+                worker.Start();
+            };
+
+            form.ShowDialog();
+        }
+
+        if (worker != null) worker.Join();
+        if (installError != null) throw installError;
+    }
+
+    static void ReportProgress(Form form, Label label, ProgressBar bar, Label detail, string text, int percent)
+    {
+        if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+        int clamped = percent < 0 ? 0 : (percent > 100 ? 100 : percent);
+        try
+        {
+            form.BeginInvoke((MethodInvoker)delegate
+            {
+                if (form.IsDisposed) return;
+                if (text != null) label.Text = text;
+                if (bar.Style != ProgressBarStyle.Continuous) bar.Style = ProgressBarStyle.Continuous;
+                bar.Value = clamped;
+                detail.Text = clamped + "%";
+            });
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
+    }
+
+    static void Install(string parent, string install, Form form, Label label, ProgressBar bar, Label detail)
     {
         Directory.CreateDirectory(parent);
         if (new DriveInfo(Path.GetPathRoot(parent)).AvailableFreeSpace < 11L * 1024 * 1024 * 1024)
@@ -97,6 +190,7 @@ class Launcher
         try
         {
             string payload = Path.Combine(tools, "payload.7z");
+            ReportProgress(form, label, bar, detail, "正在校验安装包完整性…\n首次启动约需几分钟，后续无需解包。", 0);
             using (FileStream source = File.OpenRead(Assembly.GetExecutingAssembly().Location))
             {
                 source.Seek(-8, SeekOrigin.End);
@@ -104,6 +198,9 @@ class Launcher
                 if (source.Read(length, 0, 8) != 8) throw new IOException("安装包已损坏。");
                 long count = BitConverter.ToInt64(length, 0);
                 if (count <= 0 || count > source.Length - 8) throw new IOException("安装包长度无效。");
+                long totalBytes = count;
+                long copied = 0;
+                int lastPct = 0;
                 source.Seek(-8 - count, SeekOrigin.End);
                 byte[] buffer = new byte[1024 * 1024];
                 using (SHA256 hash = SHA256.Create())
@@ -116,7 +213,13 @@ class Launcher
                         target.Write(buffer, 0, read);
                         hash.TransformBlock(buffer, 0, read, null, 0);
                         count -= read;
-                        Application.DoEvents();
+                        copied += read;
+                        int pct = totalBytes > 0 ? (int)((copied * 40L) / totalBytes) : 40;
+                        if (pct > lastPct)
+                        {
+                            lastPct = pct;
+                            ReportProgress(form, label, bar, detail, null, pct);
+                        }
                     }
                     hash.TransformFinalBlock(new byte[0], 0, 0);
                     if (BitConverter.ToString(hash.Hash).Replace("-", "").ToLowerInvariant() != PayloadHash)
@@ -129,16 +232,39 @@ class Launcher
                 using (FileStream target = File.Create(Path.Combine(tools, name)))
                     source.CopyTo(target);
             }
-            label.Text = "正在展开应用代码和基础 Python…\n完成后继续安装运行环境。";
-            Process process = Process.Start(new ProcessStartInfo(Path.Combine(tools, "7z.exe"),
-                "x \"" + payload + "\" -o\"" + staging + "\" -y -mmt=2") {
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardOutput = true, RedirectStandardError = true
-            });
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-            while (!process.WaitForExit(100)) Application.DoEvents();
-            if (process.ExitCode != 0) throw new IOException("运行环境解包失败，错误码：" + process.ExitCode);
+            ReportProgress(form, label, bar, detail, "正在展开应用代码和基础 Python…\n完成后继续安装运行环境。", 40);
+            int lastExtractPct = 40;
+            Regex pctRegex = new Regex(@"(?:^|\s)(\d{1,3})%");
+            using (Process process = Process.Start(new ProcessStartInfo(Path.Combine(tools, "7z.exe"),
+                "x \"" + payload + "\" -o\"" + staging + "\" -y -mmt=2 -bsp1") {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            }))
+            {
+                process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                {
+                    if (string.IsNullOrEmpty(e.Data)) return;
+                    MatchCollection matches = pctRegex.Matches(e.Data);
+                    if (matches.Count == 0) return;
+                    int sevenPct;
+                    if (!int.TryParse(matches[matches.Count - 1].Groups[1].Value, out sevenPct)) return;
+                    if (sevenPct < 0) sevenPct = 0;
+                    if (sevenPct > 100) sevenPct = 100;
+                    int overall = 40 + (sevenPct * 60) / 100;
+                    if (overall > lastExtractPct)
+                    {
+                        lastExtractPct = overall;
+                        ReportProgress(form, label, bar, detail, null, overall);
+                    }
+                };
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                process.WaitForExit();
+                if (process.ExitCode != 0) throw new IOException("运行环境解包失败，错误码：" + process.ExitCode);
+            }
+            ReportProgress(form, label, bar, detail, "正在完成环境配置…", 100);
             File.WriteAllText(Path.Combine(staging, "installed.ok"), PayloadHash);
             Directory.Delete(tools, true);
             Directory.Move(staging, install);

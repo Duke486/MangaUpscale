@@ -1,59 +1,54 @@
-"""Desktop job lifecycle and progress reporting."""
+"""Desktop session lifecycle via QProcess JSON-line streaming IPC."""
 
-import hashlib, json, os, subprocess, sys, time
+import json
+import os
+import tempfile
+import time
 from pathlib import Path
-from backend.fileio import read_text_shared, atomic_json
-from backend.event_stream import read_events
+
+from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer
+from PySide6.QtWidgets import QApplication
+
+from backend.fileio import atomic_json, read_text_shared
 from backend.runtime_config import load_runtime
 
-
 ROOT = Path(__file__).resolve().parent
-messagebox = None  # The Qt frontend installs its dialog adapter at startup.
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+messagebox = None
+CREATE_NO_WINDOW = 0x08000000
+
 STATES = {
     "restarting-bw": "重新处理黑白页，彩页缓存保留",
-    "skipped-user": "已跳过并清理超分缓存",
-    "restarting-book": "从头重做当前漫画",
-    "page-inference": "正在超分",
-    "page-submitted": "本页推理结束",
-    "page-complete": "本页已保存",
+    "skipped-user": "已标记跳过",
+    "skipped-existing": "成品已存在，直接跳过",
+    "skipped-conflict": "同名冲突跳过",
+    "page-inference": "正在超分推理",
+    "keep-original": "分辨率足够，保留原尺寸",
     "preparing-engine": "准备彩页加速引擎",
     "building-engine": "首次编译彩页加速引擎",
-    "engine-built": "彩页加速引擎已保存",
+    "engine-built": "彩页加速引擎就绪",
     "engine-cache-hit": "复用彩页加速引擎",
-    "repack95-encoding": "以质量95重新编码",
-    "repack95-verifying": "校验重打包文件",
-    "repack95-complete": "质量95成品已安全替换",
-    "repack95-skipped": "该成品已按质量95重打包，跳过",
-    "skipped-existing": "目标成品已存在，跳过",
-    "copying": "下载本地缓存",
-    "retrying_source": "等待网络重试",
-    "scanning": "检查页面",
-    "scanned": "本包分析完成",
-    "running": "正在超分",
-    "model-preparing": "正在处理本页",
-    "packaging-jpeg": "编码 JPG 并打包",
-    "verifying": "校验成品",
-    "complete": "本包完成",
-    "prepared": "缓存准备完成",
-    "reported": "检测完成",
-    "finished": "任务完成",
-    "finished_with_errors": "结束，有检测失败",
-    "failed": "任务失败",
-    "waiting": "等待前序任务",
-    "checking-source": "确认源文件状态",
-    "checking-prefix": "核对已下载部分",
-    "hashing-local": "校验本地下载缓存",
-    "hashing-stage": "检查本地缓存",
-    "analysing-pages": "本地逐页分析",
-    "stopped": "已停止，断点已保留",
-    "download-verified": "下载完整性验证通过",
-    "download-cache-verified": "完整下载缓存校验通过，直接复用",
-    "cache-verified": "页面缓存校验通过，直接复用",
-    "keep-original": "本页分辨率足够，保留原尺寸",
-    "retrying-book": "临时失败，正在重试",
-    "book-failed-continue": "本包失败，继续后续包",
-    "prepared-reused": "复用已准备任务，继续处理",
+    "copying": "正在预取网盘缓存",
+    "retrying_source": "网络读取波动，正在重试",
+    "analysing-pages": "分析页面尺寸与色彩",
+    "packaging-jpeg": "写入 CBZ 成品",
+    "verifying": "校验成品完整性",
+    "complete": "处理完成",
+    "reported": "扫描完成",
+    "finished": "全部任务完成",
+    "finished_with_errors": "处理结束（部分分卷异常）",
+    "blocked": "磁盘空间不足，已暂停",
+    "failed": "处理失败",
+    "stopped": "已停止，进度已保存",
+    "paused": "已暂停",
+    "running": "正在处理",
+}
+
+FRIENDLY_ERRORS = {
+    "insufficient_disk_space": "本地磁盘空间不足",
+    "input_unavailable": "漫画源目录或压缩包无法访问",
+    "output_overlaps_input": "成品保存目录不能设在漫画源目录内部，请在右上角「全局设置」中另选目录",
+    "no_supported_pages_or_archives": "所选位置未找到支持的漫画压缩包（ZIP/CBZ/EPUB）或图片",
+    "another_janai_task_is_running": "GPU 正在运行另一个漫画超分任务",
 }
 
 
@@ -65,398 +60,413 @@ def read_json(path):
         return None
 
 
-def task_path(source, output, cache, threshold, samples):
-    values = [
-        "v5-original-names",
-        os.path.normcase(os.path.abspath(source)),
-        os.path.normcase(os.path.abspath(output)),
-        threshold,
-        samples,
-    ]
-    return Path(cache) / ("job-gui-" + hashlib.sha256(json.dumps(values).encode()).hexdigest()[:20])
-
-
 class Controller:
-    def start(self, run, output_conflicts=None, *, trial=False, book_keys=()):
-        if self.process and self.process.poll() is None:
+    def is_running(self):
+        return bool(
+            getattr(self, "runner_proc", None) is not None
+            and self.runner_proc.state() != QProcess.NotRunning
+        )
+
+    def send_runner_cmd(self, **payload):
+        if self.is_running():
+            line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+            self.runner_proc.write(line)
+            return True
+        return False
+
+    def start(self, run, output_conflicts=None, *, trial=False, book_ids=None):
+        if self.is_running():
+            return
+        if hasattr(self, "selected_inputs"):
+            inputs = self.selected_inputs()
+        else:
+            raw_source = self.source.get().strip()
+            inputs = [raw_source] if raw_source else []
+        output = self.output.get().strip()
+        cache = self.cache.get().strip()
+        if not inputs:
+            messagebox.showerror("请选择漫画", "请先选择或拖入漫画文件夹 / 压缩包。")
+            return
+        if not output or not cache:
+            messagebox.showerror(
+                "缺少目录配置", "请在右上角「全局设置」中检查成品输出目录与缓存目录。"
+            )
             return
         try:
-            threshold = float(self.threshold.get())
             samples = int(self.samples.get())
-            if not 1 <= threshold <= 100 or not 1 <= samples <= 10:
-                raise ValueError()
-            source = self.source.get().strip()
-            output = self.output.get().strip()
-            cache = self.cache.get().strip()
-            if not source or not output or not cache:
+            page_height = int(self.threshold_scale.value())
+            if not 1 <= samples <= 10 or not 400 <= page_height <= 2732:
                 raise ValueError()
         except ValueError:
-            messagebox.showerror("参数错误", "请填写路径，倍率需为 1–100，抽检页数需为 1–10。")
+            messagebox.showerror("参数错误", "触发长边范围 400–2732 px，抽检页数 1–10。")
             return
+
         runtime = load_runtime(ROOT / "runtime.json")
         if not runtime or not Path(runtime.get("python", "")).is_file():
             messagebox.showerror("运行环境不可用", "runtime.json 中配置的 Python 路径不存在。")
             return
-        self.job = (
-            Path(self.existing.get().strip())
-            if self.existing.get().strip()
-            else task_path(source, output, cache, threshold, samples)
-        )
-        do_repack = False
-        if do_repack and not (self.job / "state/demand.json").exists():
-            messagebox.showerror("需要已有任务", "请先填写要重打包的已有任务目录。")
-            return
-        try:
-            lock_path = self.job / "controller/state/session.lock"
-            if os.name == "nt" and lock_path.exists():
-                import msvcrt
 
-                try:
-                    with lock_path.open("r+b") as lockfile:
-                        msvcrt.locking(lockfile.fileno(), msvcrt.LK_NBLCK, 1)
-                        lockfile.seek(0)
-                        msvcrt.locking(lockfile.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError as e:
-                    messagebox.showerror(
-                        "无法取得任务锁",
-                        f"任务可能仍在其他窗口运行，或当前窗口没有缓存目录的访问权限。请关闭此窗口，从桌面重新打开程序后继续。系统错误码：{e.errno}。",
-                    )
-                    return
-            (self.job / "status").mkdir(parents=True, exist_ok=True)
-            settings = {
-                "source": source,
-                "output": output,
-                "cache": cache,
-                "existing": self.existing.get().strip(),
-                "threshold": threshold,
-                "samples": samples,
-                "bw_mode": self.bw_mode.get(),
-                "skip_large": self.skip_large.get(),
-                "page_height": self.threshold_scale.value(),
-            }
-            atomic_json(ROOT / "gui-settings.json", settings)
-            (self.job / "status/stop.request").unlink(missing_ok=True)
-            (self.job / "status/pause.request").unlink(missing_ok=True)
-            args = [
-                runtime["python"],
+        self.save_paths(add_recent=inputs[0])
+
+        bw_code = {"平涂": "flat", "强制全局彩页": "color"}.get(self.bw_mode.get(), "manga")
+        conflicts = output_conflicts or self.conflict_policy
+
+        cfg_dir = Path(tempfile.gettempdir()) / "MangaUpscale-ipc"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        self._session_cfg_path = cfg_dir / f"session-{os.getpid()}-{int(time.time() * 1000)}.json"
+
+        cfg = {
+            "inputs": inputs,
+            "output": output,
+            "cache": cache,
+            "runtime": str(ROOT / "runtime.json"),
+            "bw_mode": bw_code,
+            "page_height": page_height,
+            "samples": samples,
+            "skip_large": bool(self.skip_large.get()),
+            "conflicts": conflicts,
+            "auto_clean_cache": bool(getattr(self, "auto_clean_cache", True)),
+            "report_only": not bool(run),
+            "book_ids": list(book_ids) if book_ids else None,
+        }
+        atomic_json(self._session_cfg_path, cfg)
+
+        proc = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("MANGA_OWNER_PID", str(os.getpid()))
+        env.insert("PYTHONIOENCODING", "utf-8")
+        proc.setProcessEnvironment(env)
+        proc.readyReadStandardOutput.connect(self._on_runner_stdout)
+        proc.readyReadStandardError.connect(self._on_runner_stderr)
+        proc.finished.connect(self._on_runner_finished)
+        proc.errorOccurred.connect(self._on_runner_error)
+
+        self.runner_proc = proc
+        self._stdout_buffer = b""
+        self._stderr_buffer = b""
+        self._stderr_lines = []
+        self.started_at = time.time()
+        self.open_trial_when_ready = trial
+        self.page_timings = {}
+        self.active_book_id = None
+        self.active_book_index = 0
+        self.active_book_total = 0
+
+        proc.start(
+            runtime["python"],
+            [
                 "-B",
                 "-u",
-                str(ROOT / "backend/demand.py"),
-                "--input",
-                source,
-                "--job",
-                str(self.job),
-                "--output-root",
-                output,
-                "--threshold",
-                str(threshold),
-                "--samples",
-                str(samples),
-                "--bw-mode",
-                {"平涂": "flat", "强制全局彩页": "color"}.get(self.bw_mode.get(), "manga"),
-                "--run" if run else "--report-only",
-            ]
-            args.extend(["--page-height", str(self.threshold_scale.value())])
-            if output_conflicts is not None:
-                args.extend(["--output-conflicts", output_conflicts])
-            if not self.skip_large.get():
-                args.append("--allow-above-recommended")
-            for key in book_keys:
-                args.extend(["--book-key", key])
-            if do_repack:
-                args.append("--repack95")
-            self.log_stream = (self.job / "status/gui-controller.log").open("ab", buffering=0)
-            self.started_at = time.time()
-            event_file = self.job / "status/events.jsonl"
-            self.event_offset = event_file.stat().st_size if event_file.exists() else 0
-            self.event_previous = None
-            self.process = subprocess.Popen(
-                args,
-                stdout=self.log_stream,
-                stderr=self.log_stream,
-                cwd=ROOT,
-                creationflags=CREATE_NO_WINDOW,
-                env={**os.environ, "MANGA_OWNER_PID": str(os.getpid())},
-            )
-            atomic_json(
-                self.job / "status/gui-process.json", {"pid": self.process.pid}, optional=True
-            )
-        except OSError as e:
-            if self.log_stream:
-                self.log_stream.close()
-                self.log_stream = None
-            messagebox.showerror("启动失败", f"无法启动任务，系统错误码 {e.errno}。")
+                str(ROOT / "backend/session_runner.py"),
+                "--config",
+                str(self._session_cfg_path),
+            ],
+        )
+        if not proc.waitForStarted(5000):
+            self.runner_proc = None
+            messagebox.showerror("启动失败", "无法启动后台处理引擎。")
             return
-        if do_repack:
-            self.repack95.set(False)
-        self.progress_book_key = None
-        self.page_timings = {}
-        self.open_trial_when_ready = trial
-        self.run_book_keys = book_keys
-        self.last_event = None
+
         self.busy(True)
-        self.status.set("正在递归检测")
-        self.detail.set("进度将自动保存")
+        self.status.set("正在扫描漫画库…")
+        self.detail.set("智能匹配全局缓存池")
+        src_hint = f" · {len(inputs)} 个源路径" if len(inputs) > 1 else ""
+        retry_hint = f"（仅处理 {len(book_ids)} 本指定分卷）" if book_ids else ""
         self.log(
-            "已启动"
-            + ("按需超分" if run else "只检测比例")
-            + "，页高低于 "
-            + str(self.threshold_scale.value())
-            + " px。"
+            f"已启动{'超分队列' if run else '快速扫描'}{src_hint}{retry_hint} · 触发阈值 < {page_height} px"
         )
 
-    def poll_progress(self):
-        parent = read_json(self.job / "status/status.json") or {}
-        summary = (
-            parent
-            if parent.get("state") == "scanning"
-            and "checked" in parent
-            and parent.get("updated_epoch", 0) >= self.started_at
-            else read_json(self.job / "status/demand-summary.json")
-        )
-        if summary:
-            rate = summary.get("needs_upscale_percent")
-            percent = "暂无比例" if rate is None else str(rate) + "%"
-            self.summary.set(
-                f"{'检测完成' if summary.get('scan_complete') else '已检测'} {summary['checked']} 包；需超分 {summary['selected']} 包（{percent}）；无需 {summary.get('not_needed', 0)} 包；失败 {summary['failed']} 包"
-            )
-        active = read_json(self.job / "status/active-task.json") or {}
-        if active.get("updated_epoch", 0) < self.started_at:
-            active = {}
-        batch = read_json(self.job / "status/batch-progress.json") or {}
-        complete = batch.get("task_completed", 0)
-        child_count = batch.get("task_total", 0)
-        available = (
-            [(parent.get("updated_epoch", 0), parent)]
-            if parent.get("updated_epoch", 0) >= self.started_at
-            else []
-        )
-        if active.get("task"):
-            active_report = read_json(self.job / "jobs" / active["task"] / "status/status.json")
-            if active_report and active_report.get("updated_epoch", 0) >= self.started_at:
-                available.append((active_report["updated_epoch"], active_report))
-        else:
-            available = [
-                item for item in available if item[1].get("updated_epoch", 0) >= self.started_at
-            ]
-        if available:
-            _, report = max(available, key=lambda item: item[0])
-            state = report.get("state", "")
-            text = STATES.get(state, state)
-            if active.get("task") and report is not parent:
-                if getattr(self, "progress_book_key", None) != active["task"]:
-                    self.progress_book_key = active["task"]
-                    manifest = read_json(self.job / "state/demand.json") or {}
-                    book = manifest.get("items", {}).get(active["task"], {})
-                    self.progress_book_name = (
-                        Path(book["source"]).name if "source" in book else active["task"][:8]
-                    )
-                text = f"{active.get('index', 0)}/{active.get('total', 0)} · {self.progress_book_name} · {text}"
-            done = report.get("completed")
-            total = report.get("total")
-            if done is not None and total is not None:
-                text += f"  {done}/{total}"
-            if report.get("bytes") is not None:
-                text += f"  {report['bytes'] / 1048576:.1f}/{report.get('total_bytes', 1) / 1048576:.1f} MB"
-
-            if report.get("code") == "unexpected_blank_page":
-                text += f" · 第 {report['page']} 页疑似异常白页"
-            self.status.set(text)
-            age = max(0, time.time() - report.get("updated_epoch", time.time()))
-            if age >= 10:
-                self.status.set(text + f" · 已等待 {int(age)} 秒")
-            if total and done is not None:
-                self.progress.stop()
-                self.progress.configure(mode="determinate", maximum=total, value=done)
-            elif report.get("total_bytes"):
-                self.progress.stop()
-                self.progress.configure(
-                    mode="determinate", maximum=report["total_bytes"], value=report.get("bytes", 0)
-                )
-            elif self.process and self.process.poll() is None:
-                if str(self.progress["mode"]) != "indeterminate":
-                    self.progress.configure(mode="indeterminate")
-                    self.progress.start(12)
-            event = (state, done, total, report.get("archive"), report.get("code"))
-            if not (self.job / "status/events.jsonl").exists() and event != self.last_event:
-                self.log(STATES.get(state, state))
-            self.last_event = event
-            detail = f"已完成 {complete} / {child_count} 本"
-            samples = getattr(self, "page_timings", {}).get(active.get("task"), [])
-            if (
-                state in ("page-inference", "page-submitted", "page-complete")
-                and total
-                and done is not None
-                and len(samples) >= 5
-            ):
-                seconds = round((total - done) * sum(samples) / len(samples))
-                if seconds > 0:
-                    duration = (
-                        f"{seconds // 60} 分 {seconds % 60} 秒"
-                        if seconds >= 60
-                        else f"{seconds} 秒"
-                    )
-                    detail += f" · 本包超分约剩 {duration}"
-            self.detail.set(detail)
-
-    def consume_events(self):
-        path = self.job / "status/events.jsonl"
-        if not path.exists():
+    def _on_runner_stdout(self):
+        if not self.runner_proc:
             return
-        events, self.event_offset = read_events(path, self.event_offset)
-        for event in events:
-            state = event.get("state", "")
-            task = event.get("task", "")
-            if task and state == "page-complete" and event.get("inference_s", 0) > 0:
-                if not hasattr(self, "page_timings"):
-                    self.page_timings = {}
-                samples = self.page_timings.setdefault(task, [])
-                samples.append(event["inference_s"] + event.get("decode_s", 0))
-                del samples[:-12]
-            key = (task, state)
-            final = (
-                event.get("total") is not None and event.get("completed") == event["total"]
-            ) or (
-                event.get("total_bytes") is not None and event.get("bytes") == event["total_bytes"]
-            )
-            if key == self.event_previous and not final:
+        self._stdout_buffer += bytes(self.runner_proc.readAllStandardOutput())
+        while b"\n" in self._stdout_buffer:
+            raw_line, self._stdout_buffer = self._stdout_buffer.split(b"\n", 1)
+            line = raw_line.decode("utf-8", "replace").strip()
+            if not line:
                 continue
-            self.event_previous = key
-            text = ("包 " + task[:8] + " · " if task else "") + STATES.get(state, state)
-            if event.get("total_bytes") is not None:
-                text += f" {event.get('bytes', 0) / 1048576:.1f}/{event['total_bytes'] / 1048576:.1f} MiB"
-            elif event.get("total") is not None:
-                text += f" {event.get('completed', 0)}/{event['total']}"
-            if event.get("model"):
-                text += " · " + event["model"]
-            if event.get("code") == "unexpected_blank_page":
-                text += f" · 第 {event['page']} 页疑似异常白页"
-            elif event.get("code"):
-                text += " " + event["code"]
-            timing = [
-                f"{label} {event[key]:.2f}s"
-                for key, label in [
-                    ("decode_s", "读取"),
-                    ("inference_s", "推理"),
-                    ("save_s", "保存校验"),
-                ]
-                if key in event
-            ]
-            if timing:
-                text += " · " + " / ".join(timing)
-            self.log(text, event.get("updated_epoch"))
-
-    def tick(self):
-        if self.closing:
-            return
-        if self.job and self.process:
             try:
-                self.poll_progress()
-                self.consume_events()
-            except OSError:
-                pass
-        if (
-            self.process
-            and self.process.poll() is not None
-            and not getattr(self, "stopping", False)
-        ):
-            code = self.process.returncode
-            self.process = None
-            self.busy(False)
-            if self.log_stream:
-                self.log_stream.close()
-                self.log_stream = None
-            failure = read_json(self.job / "status/status.json") or {}
-            reason = (
-                {
-                    "source_directory_changed": "漫画目录与原任务不同",
-                    "output_directory_changed": "输出目录与原任务不同",
-                }.get(failure.get("code"), failure.get("code", "processing_failed"))
-                + " / "
-                + failure.get("error_type", "")
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            self._handle_runner_event(msg)
+
+    def _handle_runner_event(self, msg: dict):
+        ev = msg.get("event")
+        ts = msg.get("ts")
+
+        if ev == "scan_started":
+            total = msg.get("total", 0)
+            self.status.set(f"正在扫描目录（共发现 {total} 项）…")
+            self.progress.configure(mode="determinate", maximum=max(1, total), value=0)
+
+        elif ev == "scan_progress":
+            checked = msg.get("checked", 0)
+            total = msg.get("total", 1)
+            selected = msg.get("selected", 0)
+            pct = msg.get("needs_upscale_percent")
+            pct_str = f"{pct}%" if pct is not None else "—"
+            self.progress.configure(mode="determinate", maximum=max(1, total), value=checked)
+            self.summary.set(
+                f"扫描中 {checked}/{total} · 需超分 {selected} 本（{pct_str}）· 无需 {msg.get('not_needed', 0)} 本"
             )
-            if failure.get("winerror") is not None:
-                reason += " / Windows " + str(failure["winerror"])
-            friendly = {
-                "source_directory_changed": "漫画目录与原任务不同",
-                "output_directory_changed": "保存位置与原任务不同",
-                "insufficient_disk_space": "本地磁盘空间不足",
-                "input_unavailable": "漫画目录暂时无法访问",
-                "output_overlaps_input": "实际成品目录与输入目录重叠，请另选保存位置",
-                "another_janai_task_is_running": "该任务正在其他窗口运行",
-            }
+
+        elif ev == "scan_complete":
+            s = msg.get("summary", {})
+            books = msg.get("books", [])
+            pct = s.get("needs_upscale_percent")
+            pct_str = f"{pct}%" if pct is not None else "—"
+            self.summary.set(
+                f"共 {s.get('checked', 0)} 本 · 需超分 {s.get('selected', 0)} 本（{pct_str}）· "
+                f"无需 {s.get('not_needed', 0)} 本"
+                + (f" · 异常 {s['failed']} 本" if s.get("failed") else "")
+            )
+            self.set_queue_books(books)
+            if s.get("name_conflicts_skipped"):
+                self.log(f"已跳过 {s['name_conflicts_skipped']} 个重名冲突项", ts)
+
+        elif ev == "batch_progress":
+            done = msg.get("task_completed", 0)
+            total = msg.get("task_total", 0)
+            skipped = msg.get("task_skipped", 0)
+            failed = msg.get("task_failed", 0)
+            parts = [f"队列进度 {done} / {total} 本"]
+            if skipped:
+                parts.append(f"跳过 {skipped}")
+            if failed:
+                parts.append(f"失败 {failed}")
+            self.detail.set(" · ".join(parts))
+
+        elif ev == "book_started":
+            bid = msg.get("book_id")
+            self.active_book_id = bid
+            self.active_book_index = msg.get("index", 1)
+            self.active_book_total = msg.get("total", 1)
+            self.active_book_progress = None
+            title = msg.get("title", "")
+            self.update_book_row(bid, state="running", mode=msg.get("mode"))
+            self.status.set(f"[{self.active_book_index}/{self.active_book_total}] {title} · 准备中")
+            self.log(f"开始处理：{title}", ts)
+            if hasattr(self, "preview"):
+                self.preview.on_active_book_changed(bid)
+
+        elif ev == "book_state":
+            bid = msg.get("book_id")
+            st = msg.get("state", "")
+            self.update_book_row(
+                bid,
+                state=st,
+                mode=msg.get("mode"),
+                output_path=msg.get("output_path"),
+                error_code=msg.get("code"),
+            )
+            title = self.book_title(bid)
+            if st == "complete":
+                self.log(f"✓ 已完成：{title}", ts)
+                self.refresh_storage_footer()
+                if hasattr(self, "preview"):
+                    self.preview.notify_page_ready(bid)
+            elif st == "skipped-existing":
+                self.log(f"↷ 成品已存在，跳过：{title}", ts)
+            elif st == "skipped-user":
+                self.log(f"⊘ 已跳过：{title}", ts)
+            elif st == "restarting-bw":
+                m_lbl = {"flat": "平涂", "color": "全页彩色"}.get(msg.get("mode"), "传统日漫")
+                self.log(f"↻ 切换画风为「{m_lbl}」并重做：{title}", ts)
+            elif st == "failed":
+                code = msg.get("code") or msg.get("error_type") or "未知错误"
+                if code == "unexpected_blank_page":
+                    code = f"第 {msg.get('page')} 页疑似异常白页"
+                self.log(f"✕ 处理失败：{title}（{code}）", ts)
+
+        elif ev == "page_complete":
+            bid = msg.get("book_id")
+            done = msg.get("completed", 0)
+            total = msg.get("total", 1)
+            self.active_book_progress = (done, total)
+            title = self.book_title(bid)
+            self.progress.configure(mode="determinate", maximum=max(1, total), value=done)
+            self.update_book_row(bid, state="running", progress=(done, total))
+
+            inf_s = msg.get("inference_s", 0)
+            dec_s = msg.get("decode_s", 0)
+            if inf_s > 0:
+                samples = self.page_timings.setdefault(bid, [])
+                samples.append(inf_s + dec_s)
+                del samples[:-12]
+
+            eta_str = ""
+            samples = self.page_timings.get(bid, [])
+            if len(samples) >= 3 and total > done:
+                rem = round((total - done) * sum(samples) / len(samples))
+                if rem > 0:
+                    eta_str = (
+                        f" · 约剩 {rem // 60}分{rem % 60}秒" if rem >= 60 else f" · 约剩 {rem}秒"
+                    )
+
             self.status.set(
-                ("检测完成" if failure.get("state") == "reported" else "任务完成")
-                if code == 0
-                else (
-                    "已停止，可继续"
-                    if failure.get("state") == "stopped"
-                    else friendly.get(failure.get("code"), "任务未完成，原因见下方日志")
-                )
+                f"[{self.active_book_index}/{self.active_book_total}] {title} · {done}/{total} 页{eta_str}"
             )
-            if code != 0:
-                self.log(reason)
-            if failure.get("name_conflicts_skipped"):
-                self.log(f"已跳过 {failure['name_conflicts_skipped']} 个同目录重名文件")
-            self.log("任务退出，退出码 " + str(code))
-            if code != 0 and failure.get("code") == "output_name_collision":
-                self.start(
-                    True,
-                    messagebox.output_conflicts(),
-                    book_keys=getattr(self, "run_book_keys", ()),
-                )
-            if getattr(self, "open_trial_when_ready", False):
-                self.open_trial_when_ready = False
-                if code == 0 and failure.get("state") == "reported":
-                    self.open_trial()
-        if hasattr(self, "sync_pause"):
-            self.sync_pause()
-        self.root.after(1000, self.tick)
+            if (
+                not msg.get("cached")
+                and not msg.get("passthrough")
+                and (done == 1 or done == total or done % 5 == 0)
+            ):
+                model_lbl = msg.get("model", "")
+                self.log(f"{title} · {done}/{total} 页 · {model_lbl} · 推理 {inf_s:.2f}s", ts)
+            if hasattr(self, "preview"):
+                self.preview.notify_page_ready(bid)
 
-    def stop(self):
-        if self.process and self.process.poll() is None:
-            self.status.set("正在停止，保存已有断点…")
-            self.root.update_idletasks()
-            try:
-                if self.job:
-                    (self.job / "status/stop.request").write_text("stop", encoding="ascii")
-                self.process.wait(timeout=3)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            forced = self.process.poll() is None
-            result = (
-                subprocess.run(
-                    ["taskkill", "/PID", str(self.process.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=CREATE_NO_WINDOW,
+        elif ev in ("state", "engine"):
+            st = msg.get("state", "")
+            text = STATES.get(st, st)
+            bid = msg.get("book_id") or self.active_book_id
+            prefix = ""
+            if bid and self.active_book_total:
+                prefix = (
+                    f"[{self.active_book_index}/{self.active_book_total}] {self.book_title(bid)} · "
                 )
-                if forced
-                else None
-            )
-            if result and result.returncode and self.process.poll() is None:
-                self.log("停止失败，进程仍在运行。")
-                return False
-            try:
-                self.process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.log("正在等待进程退出。")
-                return False
-            self.log(
-                "已强制停止，当前未完成页或步骤将在续跑时重做。"
-                if forced
-                else "已在检查点停止，断点已保留。"
-            )
-        self.process = None
-        self.busy(False)
-        if self.log_stream:
-            self.log_stream.close()
-            self.log_stream = None
-        self.status.set("已停止，可继续")
-        return True
+            if msg.get("total_bytes"):
+                mb_done = msg.get("bytes", 0) / 1048576
+                mb_tot = msg["total_bytes"] / 1048576
+                text += f" {mb_done:.1f}/{mb_tot:.1f} MB"
+                self.progress.configure(
+                    mode="determinate", maximum=msg["total_bytes"], value=msg.get("bytes", 0)
+                )
+            elif msg.get("total"):
+                text += f" {msg.get('completed', 0)}/{msg['total']}"
+                self.progress.configure(
+                    mode="determinate", maximum=msg["total"], value=msg.get("completed", 0)
+                )
+            self.status.set(prefix + text)
+            if st in ("building-engine", "engine-built"):
+                self.log(text, ts)
 
-    def close(self):
-        if not self.stop():
+        elif ev == "pause_changed":
+            self.paused = bool(msg.get("paused"))
+            self.pause_button.setText("继续" if self.paused else "暂停")
+            self.status.set("已暂停" if self.paused else "继续处理…")
+            self._update_status_pill(self.status.get())
+
+        elif ev == "default_mode_applied":
+            m_lbl = {"flat": "平涂", "color": "强制全局彩页"}.get(msg.get("mode"), "传统日漫")
+            self.bw_mode.set(m_lbl)
+            for b in getattr(self, "mode_buttons", []):
+                b.setChecked(b.property("mode_name") == m_lbl)
+            self.log(f"默认画风已更新为「{m_lbl}」（重新排队 {msg.get('requeued', 0)} 本）", ts)
+
+        elif ev == "session_error":
+            code = msg.get("code", "processing_failed")
+            friendly = FRIENDLY_ERRORS.get(code, f"任务异常中止：{code}")
+            self.status.set(friendly)
+            self.log(f"✕ 错误：{friendly} ({msg.get('error_type', '')})", ts)
+
+        elif ev == "session_finished":
+            st = msg.get("state", "finished")
+            if st == "reported":
+                self.status.set("扫描完成")
+            elif st == "stopped":
+                self.status.set("已停止，下次可直接继续")
+            elif st == "blocked":
+                self.status.set("本地磁盘空间不足，已停止")
+            elif st == "finished_with_errors":
+                self.status.set("处理结束，部分漫画失败（详见队列）")
+            else:
+                self.status.set("全部处理完成")
+
+            if st in ("finished", "finished_with_errors"):
+                started = getattr(self, "started_at", 0)
+                elapsed = max(0, round(time.time() - started)) if started else 0
+                if elapsed >= 3600:
+                    hrs, rem = divmod(elapsed, 3600)
+                    mins, secs = divmod(rem, 60)
+                    dur_str = f"{hrs}小时{mins}分{secs}秒"
+                elif elapsed >= 60:
+                    mins, secs = divmod(elapsed, 60)
+                    dur_str = f"{mins}分{secs}秒"
+                else:
+                    dur_str = f"{elapsed}秒"
+                summary = msg.get("summary") or {}
+                completed = int(msg.get("completed", 0))
+                skipped = int(msg.get("skipped", 0))
+                failed = int(msg.get("failed", summary.get("failed", 0)))
+                self.log(
+                    f"处理汇总：完成 {completed} 本，跳过 {skipped} 本，失败 {failed} 本 · 总耗时 {dur_str}",
+                    ts,
+                )
+                if hasattr(self, "isActiveWindow") and not self.isActiveWindow():
+                    QApplication.alert(self, 0)
+
+    def _on_runner_stderr(self, flush=False):
+        if not getattr(self, "runner_proc", None):
             return
-        self.closing = True
-        self.root.destroy()
+        chunk = bytes(self.runner_proc.readAllStandardError())
+        if chunk:
+            self._stderr_buffer = getattr(self, "_stderr_buffer", b"") + chunk
+        buf = getattr(self, "_stderr_buffer", b"")
+        lines_store = getattr(self, "_stderr_lines", None)
+        if lines_store is None:
+            self._stderr_lines = []
+            lines_store = self._stderr_lines
+        while b"\n" in buf:
+            raw_line, buf = buf.split(b"\n", 1)
+            text = raw_line.decode("utf-8", "replace").strip()
+            if text:
+                lines_store.append(text)
+        if flush and buf:
+            text = buf.decode("utf-8", "replace").strip()
+            if text:
+                lines_store.append(text)
+            buf = b""
+        self._stderr_buffer = buf
+        if len(lines_store) > 40:
+            del lines_store[:-40]
+
+    def _on_runner_error(self, error):
+        if getattr(self, "stopping", False):
+            return
+        if error == QProcess.ProcessError.FailedToStart:
+            self.log("✕ 后台引擎启动失败（FailedToStart），请检查 runtime.json 与 Python 环境。")
+            self.status.set("后台引擎启动失败")
+        elif error == QProcess.ProcessError.Crashed:
+            self._on_runner_stderr(flush=True)
+            tail = getattr(self, "_stderr_lines", [])
+            hint = f"：{tail[-1]}" if tail else ""
+            self.log(f"✕ 后台引擎异常崩溃（Crashed）{hint}")
+            self.status.set("后台引擎异常崩溃，详见运行动态")
+
+    def _on_runner_finished(self, code, _status):
+        self._on_runner_stdout()
+        self._on_runner_stderr(flush=True)
+        if getattr(self, "_session_cfg_path", None):
+            self._session_cfg_path.unlink(missing_ok=True)
+            self._session_cfg_path = None
+
+        stderr_lines = list(getattr(self, "_stderr_lines", []))
+        self.runner_proc = None
+        was_stopping = getattr(self, "stopping", False)
+        self.stopping = False
+        self.busy(False)
+        self.refresh_storage_footer()
+
+        if not was_stopping and code not in (0, 2) and stderr_lines:
+            self.log(f"✕ 后台进程非正常退出（exit={code}），诊断日志：")
+            for diag in stderr_lines[-12:]:
+                self.log(f"   | {diag}")
+            if "异常" not in self.status.get() and "失败" not in self.status.get():
+                self.status.set(f"后台进程异常退出（代码 {code}），详见运行动态")
+
+        if was_stopping:
+            self.status.set("已停止，下次可直接继续")
+            if getattr(self, "close_after_stop", False):
+                self.closing = True
+                self.preview.shutdown()
+                self.close()
+                return
+
+        if getattr(self, "open_trial_when_ready", False) and code == 0:
+            self.open_trial_when_ready = False
+            if any(b.get("needs_upscale") for b in getattr(self, "queue_books", [])):
+                QTimer.singleShot(50, self.open_trial)
+            else:
+                self.log("当前所选漫画分辨率均已达标，无需对比超分。")

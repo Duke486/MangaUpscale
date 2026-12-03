@@ -1,11 +1,15 @@
 """TensorRT tiled inference with reusable engine caches."""
 
-from control import check
+import hashlib
+import os
+import sys
 from pathlib import Path
-import hashlib, json, sys, time
+
 import numpy as np
-import torch
 import tensorrt as trt
+import torch
+import torch.nn.functional as F
+from control import check
 
 
 class Engine:
@@ -123,6 +127,21 @@ class Engine:
             ):
                 raise RuntimeError("trt_profile_failed")
             config.add_optimization_profile(profile)
+            timing_cache = None
+            timing_cache_file = (
+                cache / f"timing-sm{gpu.major}{gpu.minor}-trt{trt.__version__}.cache"
+            )
+            try:
+                cache_data = timing_cache_file.read_bytes() if timing_cache_file.exists() else b""
+                timing_cache = config.create_timing_cache(cache_data)
+                if timing_cache is None or not config.set_timing_cache(
+                    timing_cache, ignore_mismatch=False
+                ):
+                    timing_cache = config.create_timing_cache(b"")
+                    if timing_cache is not None:
+                        config.set_timing_cache(timing_cache, ignore_mismatch=False)
+            except Exception:
+                timing_cache = None
             self.emit(
                 {
                     "state": "building-engine",
@@ -134,11 +153,22 @@ class Engine:
             serialized = builder.build_serialized_network(network, config)
             if serialized is None:
                 raise RuntimeError("trt_build_failed")
+            if timing_cache is not None:
+                try:
+                    tc_bytes = bytes(timing_cache.serialize())
+                    if tc_bytes:
+                        temp_tc = timing_cache_file.with_name(
+                            f"{timing_cache_file.name}.{os.getpid()}.tmp"
+                        )
+                        temp_tc.write_bytes(tc_bytes)
+                        temp_tc.replace(timing_cache_file)
+                except Exception:
+                    pass
             temp = enginefile.with_suffix(".building")
             temp.write_bytes(bytes(serialized))
             temp.replace(enginefile)
             self.emit({"state": "engine-built", "model": key, "bytes": enginefile.stat().st_size})
-            del parser, network, config, profile, builder, serialized
+            del timing_cache, parser, network, config, profile, builder, serialized
         self.runtime = trt.Runtime(logger)
         self.engine = self.runtime.deserialize_cuda_engine(enginefile.read_bytes())
         if self.engine is None:
@@ -198,48 +228,64 @@ class Engine:
                 del self.input, self.output
             torch.cuda.empty_cache()
             self.prepare(key, model, core, pad)
-        a = np.asarray(image.convert("RGB"), dtype=np.float32) / 255
+        rgb = image if image.mode == "RGB" else image.convert("RGB")
+        a = np.array(rgb, dtype=np.uint8)
         h, w = a.shape[:2]
-        out = np.empty((h * self.scale, w * self.scale, 3), dtype=np.uint8)
         fixed = core + 2 * pad
+        scale = self.scale
+        input_dtype = self.input.dtype
         with torch.inference_mode():
-            for y in range(0, h, core):
-                for x in range(0, w, core):
-                    check()
-                    ye, xe = min(y + core, h), min(x + core, w)
-                    y0, x0 = max(y - pad, 0), max(x - pad, 0)
-                    y1, x1 = min(ye + pad, h), min(xe + pad, w)
-                    tile = a[y0:y1, x0:x1]
-                    # Preserve true image-boundary context; only pad unused tile tail.
-                    tile = np.pad(
-                        tile,
-                        ((0, fixed - tile.shape[0]), (0, fixed - tile.shape[1]), (0, 0)),
-                        mode="edge",
+            try:
+                with torch.cuda.stream(self.stream):
+                    src_gpu = (
+                        torch.from_numpy(a)
+                        .to("cuda", non_blocking=True)
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .to(torch.float32)
+                        .div_(255.0)
                     )
-                    with torch.cuda.stream(self.stream):
-                        self.input.copy_(
-                            torch.from_numpy(tile.copy()).permute(2, 0, 1).unsqueeze(0)
-                        )
-                        if not self.ctx.execute_async_v3(self.stream.cuda_stream):
-                            raise RuntimeError("trt_execute_failed")
-                    self.stream.synchronize()
-                    crop = self.output[
-                        0,
-                        :,
-                        (y - y0) * self.scale : (ye - y0) * self.scale,
-                        (x - x0) * self.scale : (xe - x0) * self.scale,
-                    ]
-                    if not torch.isfinite(crop).all():
-                        raise RuntimeError("nonfinite_output")
-                    out[y * self.scale : ye * self.scale, x * self.scale : xe * self.scale] = (
-                        crop.float()
-                        .clamp(0, 1)
-                        .mul(255)
-                        .round()
-                        .byte()
-                        .permute(1, 2, 0)
-                        .cpu()
-                        .numpy()
+                    if input_dtype != torch.float32:
+                        src_gpu = src_gpu.to(dtype=input_dtype)
+                    out_gpu = torch.empty(
+                        (h * scale, w * scale, 3), device="cuda", dtype=torch.uint8
                     )
+                    all_finite = torch.tensor(True, device="cuda")
+                    for y in range(0, h, core):
+                        ye = min(y + core, h)
+                        y0, y1 = max(y - pad, 0), min(ye + pad, h)
+                        pad_bottom = fixed - (y1 - y0)
+                        for x in range(0, w, core):
+                            check()
+                            xe = min(x + core, w)
+                            x0, x1 = max(x - pad, 0), min(xe + pad, w)
+                            pad_right = fixed - (x1 - x0)
+                            tile = src_gpu[:, :, y0:y1, x0:x1]
+                            # Preserve true image-boundary context; only pad unused tile tail.
+                            if pad_right > 0 or pad_bottom > 0:
+                                tile = F.pad(tile, (0, pad_right, 0, pad_bottom), mode="replicate")
+                            self.input.copy_(tile)
+                            if not self.ctx.execute_async_v3(self.stream.cuda_stream):
+                                raise RuntimeError("trt_execute_failed")
+                            crop = self.output[
+                                0,
+                                :,
+                                (y - y0) * scale : (ye - y0) * scale,
+                                (x - x0) * scale : (xe - x0) * scale,
+                            ]
+                            all_finite &= torch.isfinite(crop).all()
+                            out_gpu[y * scale : ye * scale, x * scale : xe * scale] = (
+                                crop.float().clamp(0, 1).mul_(255).round_().byte().permute(1, 2, 0)
+                            )
+                self.stream.synchronize()
+            except BaseException:
+                self.stream.synchronize()
+                raise
+            del src_gpu
+            if not bool(all_finite.item()):
+                del out_gpu
+                raise ValueError("nonfinite_output")
+            out = out_gpu.cpu().numpy()
+            del out_gpu
         result = Image.fromarray(out)
         return result if color else result.convert("L")

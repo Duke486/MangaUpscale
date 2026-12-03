@@ -1,13 +1,25 @@
 """Resumable image processing and verified CBZ publication."""
 
-from pathlib import Path, PurePosixPath
-import argparse, hashlib, io, json, os, re, shutil, sys, time, uuid, zipfile
-from storage import target_for, job_lock
-from control import check as check_stop, Stopped
-from fileio import atomic_json, read_text_shared
-from contextlib import redirect_stderr, redirect_stdout
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from archive_pages import IMAGES
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path, PurePosixPath
+
+from archive_pages import IMAGES as IMAGES
+from control import Stopped
+from control import check as check_stop
+from fileio import atomic_json, read_text_shared
+from storage import job_lock, target_for
 
 
 def error_report(error):
@@ -117,9 +129,9 @@ def natural(s):
 
 
 def metadata(data):
+    import numpy as np
     from color_detection import classify
     from PIL import Image
-    import numpy as np
 
     with Image.open(io.BytesIO(data)) as im:
         w, h = im.size
@@ -257,7 +269,6 @@ def verify_png(path, size):
 
 def encode_original(path, original, size):
     """Preserve exact member names AND truthful format signatures."""
-    from PIL import Image
 
     suffix = PurePosixPath(original).suffix.lower()
     formats = {
@@ -808,7 +819,6 @@ def main():
                 for item in read(job / "state/map.json")["archives"]:
                     if item["id"] not in plan["archives"]:
                         continue
-                    source = Path(item["source"])
                     target = target_for(item, plan)
                     partial = target.with_name(target.name + ".partial")
                     path = target if target.exists() else partial

@@ -1,14 +1,21 @@
 """Sample archives and prepare a resumable processing queue."""
 
-import argparse, contextlib, os, sys, zipfile, hashlib, subprocess
+import argparse
+import contextlib
+import hashlib
+import os
+import subprocess
+import sys
+import zipfile
 from pathlib import Path
-from PIL import ImageFile
-from control import check, Stopped
-from queue_runner import keep_awake
-from path_identity import batch_output_root, same_location
-from pipeline import read, write, scan, IMAGES, error_report
-from storage import default_job, signature, job_lock
+
 from archive_pages import ARCHIVES, archive_entries
+from control import Stopped, check
+from path_identity import batch_output_root, same_location
+from PIL import ImageFile
+from pipeline import IMAGES, error_report, read, scan, write
+from queue_runner import keep_awake
+from storage import default_job, job_lock, signature
 
 
 def default_threshold():
@@ -79,7 +86,7 @@ def prepare(source, job, output, count, report_only=False, threshold=None):
     job = Path(job).resolve()
     output = Path(output).resolve()
     batch_output_root(source, output)
-    if source == job or source in job.parents or source == output or source in output.parents:
+    if source in (job, output) or source in job.parents or source in output.parents:
         raise ValueError("local_paths_inside_input")
     with job_lock(job):
         config = {
@@ -167,7 +174,7 @@ def prepare(source, job, output, count, report_only=False, threshold=None):
             write(job / "status/status.json", {"state": "reported", **summary})
             return
         targets = set()
-        for key, item in data["items"].items():
+        for _key, item in data["items"].items():
             if not item.get("needs_upscale"):
                 continue
             path = Path(item["source"])
@@ -247,7 +254,6 @@ def resume_prepared(job, source, output, count, threshold):
     data = read(cp)
     config = data["config"]
     summary = read(summary_path)
-    norm = lambda p: os.path.normcase(os.path.abspath(p))
     if (
         not same_location(config["source"], source)
         or not same_location(config["output"], output)
@@ -394,13 +400,14 @@ def main():
         if failed:
             sys.exit(1)
     except Exception as e:
-        if os.environ.get("MANGA_STOP_FILE") and Path(os.environ["MANGA_STOP_FILE"]).exists():
-            e = Stopped("stopped_by_user")
-        report = error_report(e)
-        try:
+        err = (
+            Stopped("stopped_by_user")
+            if os.environ.get("MANGA_STOP_FILE") and Path(os.environ["MANGA_STOP_FILE"]).exists()
+            else e
+        )
+        report = error_report(err)
+        with contextlib.suppress(OSError):
             write(job / "status/status.json", report)
-        except OSError:
-            pass
         print(__import__("json").dumps(report))
         sys.exit(1)
 

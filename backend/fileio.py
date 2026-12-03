@@ -1,13 +1,18 @@
 """Windows readers allow atomic replacement; durable checkpoint writes retry locks."""
 
-import json, os, time, uuid
+import contextlib
+import json
+import os
+import time
+import uuid
 from pathlib import Path
 
 
 def read_text_shared(path):
     if os.name != "nt":
         return Path(path).read_text(encoding="utf-8-sig")
-    import ctypes, msvcrt
+    import ctypes
+    import msvcrt
     from ctypes import wintypes
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -59,7 +64,5 @@ def atomic_json(path, value, optional=False):
             return False
         raise
     finally:
-        try:
+        with contextlib.suppress(OSError):
             temporary.unlink(missing_ok=True)
-        except OSError:
-            pass

@@ -1,6 +1,8 @@
 """Stop a child when its owning process exits; retain disk checkpoints."""
 
-import os, ctypes, threading
+import ctypes
+import os
+import threading
 
 
 def start():

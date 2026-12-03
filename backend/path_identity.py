@@ -5,7 +5,9 @@ from pathlib import Path
 
 
 def same_location(first, second):
-    normalize = lambda p: os.path.normcase(os.path.abspath(p))
+    def normalize(p):
+        return os.path.normcase(os.path.abspath(p))
+
     if normalize(first) == normalize(second):
         return True
     try:

@@ -1,11 +1,12 @@
 """Reuse the saved selection, skip existing outputs, rebuild only missing books."""
 
-from pathlib import Path
 import os
-from pipeline import read, write, scan, sha
-from storage import target_for
+from pathlib import Path
+
 from control import check
 from path_identity import batch_output_root, saved_locations
+from pipeline import read, scan, sha, write
+from storage import target_for
 
 
 def rules_for(mode):
@@ -140,7 +141,7 @@ def prepare_saved(
             continue
         check()
         child = job / "jobs" / key
-        from book_actions import choice, apply
+        from book_actions import apply, choice
 
         expected = targets[key]
         if (child / "plan.json").is_file():
@@ -168,8 +169,8 @@ def prepare_saved(
             continue
         ready = False
         if (child / "state/map.json").exists() and (child / "plan.json").exists():
-            from storage import job_lock, refresh_colors
             from color_detection import VERSION
+            from storage import job_lock, refresh_colors
 
             mapping = read(child / "state/map.json")
             inventory = read(child / "status/inventory.json")

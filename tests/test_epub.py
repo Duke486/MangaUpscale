@@ -2,12 +2,12 @@
 
 import io
 import os
-from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 import zipfile
+from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -135,7 +135,7 @@ class EpubSupport(unittest.TestCase):
         with zipfile.ZipFile(target) as archive:
             self.assertEqual(archive.namelist(), [f"{i:06d}.jpg" for i in range(1, 5)])
             self.assertIsNone(archive.testzip())
-            for name, width in zip(archive.namelist(), (83, 81, 82, 81)):
+            for name, width in zip(archive.namelist(), (83, 81, 82, 81), strict=True):
                 with Image.open(io.BytesIO(archive.read(name))) as image:
                     image.load()
                     self.assertEqual(image.size, (width * 4, 400))

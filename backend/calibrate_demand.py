@@ -1,11 +1,17 @@
 """Estimate a page-height threshold from a random sample."""
 
-import argparse, os, random, secrets, sys, contextlib, math
+import argparse
+import contextlib
+import os
+import random
+import secrets
+import sys
 from pathlib import Path
-from demand import sample
-from pipeline import read, write, error_report
-from storage import signature, job_lock
+
 from archive_pages import ARCHIVES
+from demand import sample
+from pipeline import error_report, read, write
+from storage import job_lock, signature
 
 
 def cutoff(values):
@@ -136,10 +142,8 @@ def main():
         sys.exit(0 if report["threshold"] else 1)
     except Exception as e:
         report = error_report(e)
-        try:
+        with contextlib.suppress(OSError):
             write(Path(a.job) / "status/status.json", report)
-        except OSError:
-            pass
         print(__import__("json").dumps(report))
         sys.exit(1)
 

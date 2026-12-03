@@ -1,12 +1,18 @@
 """Local-only quality conversion with verified atomic publication and recovery."""
 
+import hashlib
+import io
+import os
+import time
+import uuid
+import zipfile
 from pathlib import Path, PurePosixPath
-import hashlib, io, os, time, uuid, zipfile
-from PIL import Image
-from pipeline import read, write, sha, open_generated, IMAGES, error_report
-from storage import target_for, job_lock
-from control import check, Stopped
+
+from control import Stopped, check
 from path_identity import batch_output_root, saved_locations
+from PIL import Image
+from pipeline import IMAGES, error_report, open_generated, read, sha, write
+from storage import job_lock, target_for
 
 
 def digest(data):
@@ -234,7 +240,10 @@ def repack_task(job, source, output):
     if not manifest.exists():
         raise ValueError("repack_requires_existing_job")
     saved = read(manifest)
-    norm = lambda p: os.path.normcase(os.path.abspath(p))
+
+    def norm(p):
+        return os.path.normcase(os.path.abspath(p))
+
     source, output = saved_locations(saved["config"], source, output)
     root = batch_output_root(source, output)
     results = []

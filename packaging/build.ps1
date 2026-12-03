@@ -17,7 +17,7 @@ if (!(Test-Path (Join-Path (Split-Path $seven) '7z.dll'))) {
     if ((Split-Path $seven) -like '*shims') { $seven=Join-Path (Split-Path (Split-Path $seven)) 'apps/7zip/current/7z.exe' }
     else { $seven=Join-Path $env:ProgramFiles '7-Zip/7z.exe' }
 }
-foreach ($name in @('pyproject.toml','bootstrap.py','setup_client.py','gui.py','controller.py','preview_panel.py','trial_dialog.py','check.svg','runtime.json','README.md','THIRD_PARTY.md','licenses','backend')) {
+foreach ($name in @('pyproject.toml','bootstrap.py','setup_client.py','gui.py','controller.py','preview_panel.py','trial_dialog.py','check.svg','arrow-up.svg','arrow-down.svg','runtime.json','README.md','THIRD_PARTY.md','licenses','backend','ui')) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $build -Recurse -Force
 }
 & robocopy (Join-Path $root 'runtime/python') (Join-Path $build 'runtime/python') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /XD site-packages __pycache__ include libs tcl Scripts /XF *.pyc *.pyo | Out-Null
@@ -32,11 +32,11 @@ if (Test-Path -LiteralPath $payload) { Remove-Item -LiteralPath $payload }
 Push-Location $build
 try { & $seven a -t7z $payload . -mx=3 -mmt=2 '-xr!__pycache__' '-xr!*.pyc'; if ($LASTEXITCODE -ne 0) { throw 'Client compression failed' } } finally { Pop-Location }
 $hash=(Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash.ToLowerInvariant()
-$source=(Get-Content (Join-Path $PSScriptRoot 'Launcher.cs') -Raw).Replace('PAYLOAD_HASH',$hash).Replace('APP_VERSION',$version)
+$source=(Get-Content (Join-Path $PSScriptRoot 'Launcher.cs') -Raw -Encoding UTF8).Replace('PAYLOAD_HASH',$hash).Replace('APP_VERSION',$version)
 $generated=Join-Path $dist 'Launcher.cs'
-[IO.File]::WriteAllText($generated,$source,[Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($generated,$source,[Text.UTF8Encoding]::new($true))
 $stub=Join-Path $dist 'stub.exe'
-& "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /debug- /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/resource:$seven,7z.exe" "/resource:$(Join-Path (Split-Path $seven) '7z.dll'),7z.dll" "/out:$stub" $generated
+& "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /debug- /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/resource:$seven,7z.exe" "/resource:$(Join-Path (Split-Path $seven) '7z.dll'),7z.dll" "/out:$stub" $generated
 if ($LASTEXITCODE -ne 0) { throw 'Launcher compilation failed' }
 $output=Join-Path $dist "MangaUpscale-$version-Windows-x64.exe"
 $stream=[IO.File]::Create($output)

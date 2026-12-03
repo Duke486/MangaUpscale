@@ -1,7 +1,7 @@
 """Read ZIP pages or EPUB raster pages in publication order, without extracting files."""
 
-from pathlib import PurePosixPath
 import posixpath
+from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree as ET
 
