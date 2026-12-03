@@ -48,7 +48,11 @@ def fast_page_metadata(data: bytes):
 
 def book_id_for(source, sig=None):
     """Stable content-aware fingerprint across different parent scan folders."""
-    norm = os.path.normcase(os.path.abspath(str(source)))
+    try:
+        resolved = str(Path(source).resolve())
+    except OSError:
+        resolved = os.path.abspath(str(source))
+    norm = os.path.normcase(resolved)
     if sig is None:
         s = Path(source).stat()
         sig = {"size": s.st_size, "mtime_ns": s.st_mtime_ns}
