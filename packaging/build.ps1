@@ -17,13 +17,24 @@ if (!(Test-Path (Join-Path (Split-Path $seven) '7z.dll'))) {
     if ((Split-Path $seven) -like '*shims') { $seven=Join-Path (Split-Path (Split-Path $seven)) 'apps/7zip/current/7z.exe' }
     else { $seven=Join-Path $env:ProgramFiles '7-Zip/7z.exe' }
 }
-foreach ($name in @('pyproject.toml','bootstrap.py','setup_client.py','gui.py','controller.py','preview_panel.py','trial_dialog.py','check.svg','arrow-up.svg','arrow-down.svg','runtime.json','README.md','THIRD_PARTY.md','licenses','backend','ui')) {
+foreach ($name in @('pyproject.toml','bootstrap.py','setup_client.py','doctor.py','gui.py','controller.py','preview_panel.py','trial_dialog.py','check.svg','arrow-up.svg','arrow-down.svg','runtime.json','README.md','THIRD_PARTY.md','licenses','backend','ui')) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $build -Recurse -Force
+}
+if (Test-Path -LiteralPath (Join-Path $root 'LICENSE')) {
+    Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $build -Force
 }
 & robocopy (Join-Path $root 'runtime/python') (Join-Path $build 'runtime/python') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /XD site-packages __pycache__ include libs tcl Scripts /XF *.pyc *.pyo | Out-Null
 if ($LASTEXITCODE -gt 7) { throw 'Python copy failed' }
-& robocopy (Join-Path $root 'runtime/nunif') (Join-Path $build 'runtime/nunif') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /XD __pycache__ .git /XF *.pyc *.pyo AGENTS.md | Out-Null
-if ($LASTEXITCODE -gt 7) { throw 'nunif copy failed' }
+$nunifDst=Join-Path $build 'runtime/nunif'
+New-Item -ItemType Directory -Force -Path $nunifDst | Out-Null
+foreach ($doc in @('LICENSE','NOTICE')) {
+    $docSrc=Join-Path $root "runtime/nunif/$doc"
+    if (Test-Path -LiteralPath $docSrc) { Copy-Item -LiteralPath $docSrc -Destination $nunifDst -Force }
+}
+& robocopy (Join-Path $root 'runtime/nunif/nunif') (Join-Path $nunifDst 'nunif') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /XD __pycache__ rc /XF *.pyc *.pyo | Out-Null
+if ($LASTEXITCODE -gt 7) { throw 'nunif core copy failed' }
+& robocopy (Join-Path $root 'runtime/nunif/waifu2x') (Join-Path $nunifDst 'waifu2x') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /XD __pycache__ training web unlimited_waifu2x docs appendix locales /XF *.pyc *.pyo | Out-Null
+if ($LASTEXITCODE -gt 7) { throw 'waifu2x copy failed' }
 $tools=Join-Path $build 'runtime/tools'
 New-Item -ItemType Directory -Force -Path $tools | Out-Null
 Copy-Item -LiteralPath $seven,(Join-Path (Split-Path $seven) '7z.dll') -Destination $tools

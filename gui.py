@@ -635,6 +635,13 @@ class App(QMainWindow, controller.Controller):
                 True,
             )
         )
+        info_lay.addWidget(
+            label(
+                "• 许可与合规：MangaJaNai / IllustrationJaNai 模型遵循 CC BY-NC 4.0（仅限非商业使用），请仅处理合法拥有的本地文件；详情见 THIRD_PARTY.md。",
+                "muted",
+                True,
+            )
+        )
         advanced_layout.addWidget(info_box)
         left.addStretch()
 

@@ -324,12 +324,18 @@ def main():
             name = sorted(candidates)[0]
             target = ROOT / models[0][1]["path"]
             target.parent.mkdir(parents=True, exist_ok=True)
-            with target.with_suffix(".partial").open("wb") as output:
+            partial = target.with_suffix(".partial")
+            with partial.open("wb") as output:
                 subprocess.run(
                     [str(seven), "x", "-so", str(archive), name], stdout=output, check=True
                 )
-            target.with_suffix(".partial").replace(target)
-            models[0][1]["sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+            actual_sha256 = hashlib.sha256(partial.read_bytes()).hexdigest()
+            expected_sha256 = models[0][1].get("sha256")
+            if expected_sha256 and actual_sha256 != expected_sha256:
+                partial.unlink(missing_ok=True)
+                raise RuntimeError("模型校验失败：" + target.name)
+            partial.replace(target)
+            models[0][1]["sha256"] = actual_sha256
         else:
             with zipfile.ZipFile(archive) as source:
                 for _, model in models:

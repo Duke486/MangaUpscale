@@ -224,6 +224,60 @@ class SetupClientFetchTests(unittest.TestCase):
             )
             self.assertEqual(setup_client._resolve_download_url(other_url), other_url)
 
+    def test_color_model_sha256_mismatch_is_rejected(self):
+        import hashlib
+        import json
+
+        fake_root = self.root / "client"
+        (fake_root / "runtime/tools").mkdir(parents=True)
+        (fake_root / "dependencies.ok").write_text("ready", encoding="utf-8")
+        (fake_root / "runtime/models").mkdir(parents=True)
+        # Pre-populate non-color models so setup_client only processes the color group
+        config = {
+            "python": "runtime/python/python.exe",
+            "models": {
+                "manga-1200": {
+                    "path": "runtime/models/m.pth",
+                    "sha256": hashlib.sha256(b"m").hexdigest(),
+                },
+                "flat-art-denoise2": {
+                    "path": "runtime/models/f.pth",
+                    "sha256": hashlib.sha256(b"f").hexdigest(),
+                },
+                "illustration-detail-fdat-m-2x": {
+                    "path": "runtime/models/color.onnx",
+                    "onnx": "runtime/models/color.onnx",
+                    "sha256": "0" * 64,
+                },
+            },
+        }
+        (fake_root / "runtime/models/m.pth").write_bytes(b"m")
+        (fake_root / "runtime/models/f.pth").write_bytes(b"f")
+        (fake_root / "runtime.json").write_text(json.dumps(config), encoding="utf-8")
+
+        def fake_fetch(_url, dest):
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            Path(dest).write_bytes(b"fake-7z")
+
+        def fake_check_output(_cmd, **_kw):
+            return "Path = 2x_IllustrationJaNai_V3detail_FDAT_M_bf16.onnx\n"
+
+        def fake_run(_cmd, stdout=None, check=False):
+            stdout.write(b"tampered-onnx-bytes")
+
+        with (
+            patch.object(setup_client, "ROOT", fake_root),
+            patch.object(setup_client, "fetch", side_effect=fake_fetch),
+            patch.object(setup_client.subprocess, "check_output", side_effect=fake_check_output),
+            patch.object(setup_client.subprocess, "run", side_effect=fake_run),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            setup_client.main()
+
+        self.assertIn("模型校验失败", str(ctx.exception))
+        self.assertFalse((fake_root / "runtime/models/color.onnx").exists())
+        self.assertFalse((fake_root / "runtime/models/color.partial").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

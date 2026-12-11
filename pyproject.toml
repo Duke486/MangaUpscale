@@ -1,7 +1,8 @@
 [project]
 name = "manga-upscaler-desktop"
-version = "6.0.0"
+version = "6.0.1"
 description = "Local Windows manga upscaler with global SQLite cache pool and resident GPU pipeline"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 
 [tool.ruff]
